@@ -469,17 +469,15 @@ class ReudyEngine:
                 for index in range(len(seed))
                 if 4 <= seed.content_length(index) <= 60
             ]
-            candidates = [
-                message
-                for message in (
-                    seed[index]
-                    for index in self._rng.sample(
-                        eligible,
-                        min(80, len(eligible)),
-                    )
-                )
-                if "\n" not in message.content
-            ]
+            # Draw in random order until 80 single-line messages are found,
+            # so multi-line ones cannot crowd the usable ones out.
+            self._rng.shuffle(eligible)
+            for index in eligible:
+                message = seed[index]
+                if "\n" not in message.content:
+                    candidates.append(message)
+                    if len(candidates) == 80:
+                        break
         if not candidates:
             return "まだ名言にできる記憶がない。"
 

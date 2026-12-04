@@ -132,6 +132,15 @@ class SeedCorpusTests(unittest.TestCase):
         assert reply is not None
         self.assertEqual(reply.text, "短い返事")
 
+    def test_oracle_quote_finds_the_one_single_line_seed(self) -> None:
+        seed = SeedCorpus([(0, "二行の\n発話")] * 200 + [(0, "唯一の名言")])
+        for rng_seed in range(20):
+            engine = ReudyEngine(
+                seed_messages=seed,
+                rng=random.Random(rng_seed),
+            )
+            self.assertIn("「唯一の名言」", engine.oracle_quote([]))
+
 
 if __name__ == "__main__":
     unittest.main()
