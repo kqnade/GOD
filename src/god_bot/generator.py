@@ -5,23 +5,31 @@ import random
 import re
 import shlex
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
-from pathlib import Path
 
-from janome.tokenizer import Tokenizer
-
+from .corpus import (
+    MemoryMessage,
+    SeedCorpus,
+    load_seed_corpus,
+    normalize_tail,
+    tail_keys,
+)
 from .proper_nouns import normalize_proper_noun
+from .tokenizer import TOKENIZER as _TOKENIZER
 
-
-@dataclass(frozen=True, slots=True)
-class MemoryMessage:
-    message_id: int
-    author_id: int
-    content: str
-    conversation_id: int = 0
+__all__ = [
+    "GeneratedReply",
+    "MemoryMessage",
+    "ReudyEngine",
+    "SeedCorpus",
+    "extract_words",
+    "load_seed_corpus",
+    "normalize_tail",
+    "tail_keys",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,37 +45,32 @@ class _NounTerm:
     proper: bool
 
 
-_TOKENIZER = Tokenizer()
-_NON_REUDY_TAIL_CHARS = re.compile(r"[^ぁ-んー−？！?!\.]+")
+class _Memory(Sequence[MemoryMessage]):
+    """The seed corpus followed by Discord memory, without copying either."""
+
+    __slots__ = ("seed", "dynamic")
+
+    def __init__(
+        self,
+        seed: SeedCorpus,
+        dynamic: Sequence[MemoryMessage],
+    ) -> None:
+        self.seed = seed
+        self.dynamic = dynamic
+
+    def __len__(self) -> int:
+        return len(self.seed) + len(self.dynamic)
+
+    def __getitem__(self, index: int) -> MemoryMessage:
+        seed_count = len(self.seed)
+        if index < seed_count:
+            return self.seed[index]
+        return self.dynamic[index - seed_count]
+
+
 _ASCII_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.+#-]*\Z")
 _DAILY_LUCKY_SAMPLE_SIZE = 100
-
-
-def load_seed_corpus(path: Path | None) -> list[MemoryMessage]:
-    if path is None:
-        return []
-    messages: list[MemoryMessage] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        conversation_id = 0
-        content = line
-        prefix, separator, remainder = line.partition("\t")
-        if separator and prefix.lstrip("-").isdigit():
-            conversation_id = int(prefix)
-            content = remainder.strip()
-        if not content:
-            continue
-        messages.append(
-            MemoryMessage(
-                message_id=-(len(messages) + 1),
-                author_id=len(messages) % 2,
-                content=content,
-                conversation_id=conversation_id,
-            )
-        )
-    return messages
+_SEED_PICK_ATTEMPTS = 32
 
 
 def _looks_like_ascii_name(surface: str) -> bool:
@@ -262,37 +265,13 @@ def extract_words(
     return tuple(words)
 
 
-def normalize_tail(text: str) -> str:
-    """Match Reudy's hiragana-and-punctuation-only tail normalizer."""
-    normalized = _NON_REUDY_TAIL_CHARS.sub("", text)
-    return (
-        normalized.replace("？", "?")
-        .replace("！", "!")
-        .replace("−", "ー")
-    )
-
-
-def tail_keys(text: str, *, comparison_length: int = 6) -> set[str]:
-    """Return the same tail and one-character-omission keys Reudy indexes."""
-    normalized = normalize_tail(text)
-    if len(normalized) <= 1:
-        return set()
-    if len(normalized) < comparison_length:
-        return {normalized}
-
-    tail = normalized[-comparison_length:]
-    keys = {tail}
-    keys.update(tail[:index] + tail[index + 1 :] for index in range(len(tail)))
-    return keys
-
-
 class ReudyEngine:
     """A small Python port of Reudy's free-speech selection algorithm."""
 
     def __init__(
         self,
         *,
-        seed_messages: list[MemoryMessage] | None = None,
+        seed_messages: Sequence[MemoryMessage] | None = None,
         seed_corpus_weight: float = 0.15,
         recent_unused_messages: int = 100,
         repeat_proof_messages: int = 50,
@@ -322,11 +301,11 @@ class ReudyEngine:
         )
         self._proper_nouns: tuple[str, ...] = ()
         self.set_proper_nouns(proper_nouns)
-        self._seed_messages = list(seed_messages or [])
-        self._seed_tail_index: dict[str, list[int]] = {}
-        for index, message in enumerate(self._seed_messages):
-            for key in tail_keys(message.content):
-                self._seed_tail_index.setdefault(key, []).append(index)
+        self._seed_messages = (
+            seed_messages
+            if isinstance(seed_messages, SeedCorpus)
+            else SeedCorpus.from_messages(seed_messages or ())
+        )
 
     def reset_state(self) -> None:
         self._recent_base_ids.clear()
@@ -360,12 +339,12 @@ class ReudyEngine:
     def associated_words(
         self,
         query: str,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
         *,
         limit: int = 8,
     ) -> tuple[str, ...]:
         """Return learned content words from vector-near utterances."""
-        messages = self._seed_messages + dynamic_messages
+        messages = _Memory(self._seed_messages, dynamic_messages)
         seed_count = len(self._seed_messages)
         seed_sample_size = min(seed_count, 512)
         seed_indices = (
@@ -421,7 +400,7 @@ class ReudyEngine:
 
     def fortune(
         self,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
     ) -> str:
         """Build an intentionally dubious fortune from learned words."""
         source = list(dynamic_messages)
@@ -471,7 +450,7 @@ class ReudyEngine:
 
     def oracle_quote(
         self,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
     ) -> str:
         """Frame one short memory as a dubious divine quotation."""
         candidates = [
@@ -484,13 +463,22 @@ class ReudyEngine:
             )
         ]
         if not candidates:
+            seed = self._seed_messages
+            eligible = [
+                index
+                for index in range(len(seed))
+                if 4 <= seed.content_length(index) <= 60
+            ]
             candidates = [
                 message
-                for message in self._seed_messages
-                if (
-                    4 <= len(message.content) <= 60
-                    and "\n" not in message.content
+                for message in (
+                    seed[index]
+                    for index in self._rng.sample(
+                        eligible,
+                        min(80, len(eligible)),
+                    )
                 )
+                if "\n" not in message.content
             ]
         if not candidates:
             return "まだ名言にできる記憶がない。"
@@ -522,7 +510,7 @@ class ReudyEngine:
     def judge_dispute(
         self,
         expression: str,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
     ) -> str:
         """Choose between two sides and justify it with remembered nouns."""
         try:
@@ -576,7 +564,7 @@ class ReudyEngine:
 
     def daily_lucky_item(
         self,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
         day: date,
     ) -> str:
         """Build a stable adjective+noun lucky item for a JST calendar day."""
@@ -631,7 +619,7 @@ class ReudyEngine:
 
     def summarize_messages(
         self,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
     ) -> str:
         """Summarize a day as counts, frequent words, and one odd sentence."""
         if not messages:
@@ -696,7 +684,7 @@ class ReudyEngine:
             )
         return ordered
 
-    def _usable(self, messages: list[MemoryMessage], index: int) -> bool:
+    def _usable(self, messages: Sequence[MemoryMessage], index: int) -> bool:
         if not 0 <= index < len(messages):
             return False
         message = messages[index]
@@ -715,7 +703,7 @@ class ReudyEngine:
 
     def _response_to(
         self,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
         prompt_index: int,
         *,
         drift: bool = False,
@@ -760,7 +748,7 @@ class ReudyEngine:
     def _base_using_similarity(
         self,
         input_text: str,
-        messages: list[MemoryMessage],
+        messages: _Memory,
         *,
         drift: bool = False,
     ) -> int | None:
@@ -768,19 +756,14 @@ class ReudyEngine:
         if not input_keys:
             return None
 
-        seed_prompt_index_set: set[int] = set()
-        for key in input_keys:
-            seed_prompt_index_set.update(
-                self._seed_tail_index.get(key, ())
-            )
-        seed_count = len(self._seed_messages)
+        seed_count = len(messages.seed)
         dynamic_prompt_indices = [
-            index
-            for index in range(seed_count, len(messages))
-            if tail_keys(messages[index].content) & input_keys
+            seed_count + offset
+            for offset, message in enumerate(messages.dynamic)
+            if tail_keys(message.content) & input_keys
         ]
         prompt_indices = self._weighted_order(
-            list(seed_prompt_index_set),
+            list(messages.seed.tail_matches(input_keys)),
             dynamic_prompt_indices,
         )
 
@@ -806,7 +789,7 @@ class ReudyEngine:
     def _base_using_keyword(
         self,
         words: list[str],
-        messages: list[MemoryMessage],
+        messages: _Memory,
         *,
         drift: bool = False,
     ) -> int | None:
@@ -817,22 +800,13 @@ class ReudyEngine:
         best_probability = 0
         checked = 0
         for word in shuffled_words:
-            prompt_indices = [
-                index
-                for index, message in enumerate(messages)
-                if word in message.content
-            ]
-            seed_count = len(self._seed_messages)
+            seed_count = len(messages.seed)
             prompt_indices = self._weighted_order(
+                messages.seed.indices_containing(word),
                 [
-                    index
-                    for index in prompt_indices
-                    if index < seed_count
-                ],
-                [
-                    index
-                    for index in prompt_indices
-                    if index >= seed_count
+                    seed_count + offset
+                    for offset, message in enumerate(messages.dynamic)
+                    if word in message.content
                 ],
             )
             for prompt_index in prompt_indices:
@@ -887,32 +861,48 @@ class ReudyEngine:
             base = "(" + base
         return base
 
-    def _random_base(self, messages: list[MemoryMessage]) -> int | None:
+    def _random_usable_seed(
+        self,
+        messages: Sequence[MemoryMessage],
+    ) -> int | None:
+        """Pick a usable seed message uniformly without listing them all."""
         seed_count = len(self._seed_messages)
-        usable_seed = [
+        if not seed_count:
+            return None
+        for _ in range(_SEED_PICK_ATTEMPTS):
+            index = self._rng.randrange(seed_count)
+            if self._usable(messages, index):
+                return index
+        usable = [
             index
             for index in range(seed_count)
             if self._usable(messages, index)
         ]
+        return self._rng.choice(usable) if usable else None
+
+    def _random_base(
+        self,
+        messages: Sequence[MemoryMessage],
+    ) -> int | None:
+        seed_count = len(self._seed_messages)
+        seed_choice = self._random_usable_seed(messages)
         usable_dynamic = [
             index
             for index in range(seed_count, len(messages))
             if self._usable(messages, index)
         ]
-        if usable_seed and usable_dynamic:
-            choices = (
-                usable_seed
-                if self._rng.random() < self._seed_corpus_weight
-                else usable_dynamic
-            )
-        else:
-            choices = usable_seed or usable_dynamic
-        return self._rng.choice(choices) if choices else None
+        if seed_choice is not None and usable_dynamic:
+            if self._rng.random() < self._seed_corpus_weight:
+                return seed_choice
+            return self._rng.choice(usable_dynamic)
+        if seed_choice is not None:
+            return seed_choice
+        return self._rng.choice(usable_dynamic) if usable_dynamic else None
 
     def _distant_base(
         self,
         input_text: str,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
     ) -> int | None:
         """Choose a complete learned utterance that is unlike the input."""
         seed_count = len(self._seed_messages)
@@ -970,7 +960,7 @@ class ReudyEngine:
         self,
         base: str,
         base_index: int,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
         *,
         force: bool = False,
     ) -> str:
@@ -1048,7 +1038,7 @@ class ReudyEngine:
         self,
         reference: str,
         base_index: int,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
         *,
         limit: int,
     ) -> list[int]:
@@ -1114,7 +1104,7 @@ class ReudyEngine:
         self,
         base: str,
         base_index: int,
-        messages: list[MemoryMessage],
+        messages: Sequence[MemoryMessage],
         *,
         force: bool = False,
     ) -> str:
@@ -1195,10 +1185,10 @@ class ReudyEngine:
     def respond(
         self,
         input_text: str,
-        dynamic_messages: list[MemoryMessage],
+        dynamic_messages: Sequence[MemoryMessage],
     ) -> GeneratedReply | None:
         """Choose and mangle a response using Reudy's decision order."""
-        messages = self._seed_messages + dynamic_messages
+        messages = _Memory(self._seed_messages, dynamic_messages)
         new_words = list(extract_words(input_text, self._proper_nouns))
         drift = self._rng.random() < self._response_drift_rate
         if new_words:

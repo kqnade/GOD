@@ -4,9 +4,6 @@ import io
 import unicodedata
 from dataclasses import dataclass
 
-import qrcode
-from qrcode.exceptions import DataOverflowError
-
 
 class QrError(ValueError):
     pass
@@ -26,6 +23,10 @@ def make_qr_image(raw_text: str) -> QrImage:
     encoded = text.encode("utf-8")
     if len(encoded) > 1_000:
         raise QrError("QRにする文字列はUTF-8で1,000バイト以内にしてね。")
+
+    # Imported here so qrcode and Pillow load only when a QR is requested.
+    import qrcode
+    from qrcode.exceptions import DataOverflowError
 
     qr = qrcode.QRCode(
         version=None,

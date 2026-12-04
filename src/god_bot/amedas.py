@@ -7,10 +7,14 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from PIL import Image, ImageDraw, ImageFont
+# Pillow is imported inside the functions that draw, so the bot only pays
+# for it once someone asks for an image.
+if TYPE_CHECKING:
+    from PIL import Image, ImageFont
 
 
 class AmedasError(RuntimeError):
@@ -80,6 +84,8 @@ def _fetch_json(url: str) -> dict[str, object]:
 
 
 def _fetch_tile(z: int, x: int, y: int) -> Image.Image:
+    from PIL import Image
+
     raw = _request(_GSI_TILE.format(z=z, x=x, y=y))
     with Image.open(io.BytesIO(raw)) as image:
         return image.convert("RGB")
@@ -186,6 +192,8 @@ def _choose_zoom(bounds: tuple[float, float, float, float]) -> int:
 
 
 def _font(size: int, *, index: int = 0) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    from PIL import ImageFont
+
     for path in _FONT_PATHS:
         try:
             return ImageFont.truetype(path, size=size, index=index)
@@ -322,6 +330,8 @@ def _point_in_geometry(
 def _make_basemap(
     bounds: tuple[float, float, float, float],
 ) -> tuple[Image.Image, int, float, float, float, float]:
+    from PIL import Image
+
     width, height = 1000, 650
     zoom = min(10, _choose_zoom(bounds) + 1)
     south, north, west, east = bounds
@@ -385,6 +395,8 @@ def render_amedas_image(
     observations: dict[str, object],
     geometry: dict[str, object] | None = None,
 ) -> AmedasImage:
+    from PIL import Image, ImageDraw
+
     map_image, zoom, left, top, scale_x, scale_y = _make_basemap(bounds)
     image = Image.new("RGB", (1000, 770), "white")
     image.paste(map_image, (0, 80))
