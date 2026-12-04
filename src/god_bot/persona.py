@@ -3,9 +3,8 @@ from __future__ import annotations
 import random
 import re
 
-from janome.tokenizer import Tokenizer
+from .tokenizer import TOKENIZER as _TOKENIZER
 
-_TOKENIZER = Tokenizer()
 _CASUAL_SENTENCE_RE = re.compile(
     r"(?P<body>[^。.!！?？\n]+?)"
     r"(?P<polite>でした|です)"

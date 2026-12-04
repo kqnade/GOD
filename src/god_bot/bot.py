@@ -24,6 +24,7 @@ from .lisp import LispError, evaluate_lisp
 from .persona import apply_cute_tone, apply_persona
 from .qr import QrError, make_qr_image
 from .scheduler import JST, is_sleeping_time, next_lifecycle_event
+from .tokenizer import release_free_memory
 from .utilities import (
     HELP_TEXT,
     CalculationError,
@@ -57,7 +58,12 @@ CONFUSED_FALLBACKS = (
 
 class LearningBot(discord.Client):
     def __init__(self, config: Config) -> None:
-        intents = discord.Intents.default()
+        # Subscribe only to what the bot reads: guild and channel metadata
+        # and guild messages. Typing, reaction, voice and DM events would
+        # only be parsed, cached and thrown away.
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.guild_messages = True
         intents.message_content = True
         super().__init__(
             intents=intents,
@@ -76,6 +82,8 @@ class LearningBot(discord.Client):
             word_splice_rate=self.config.word_splice_rate,
             word_mutation_rate=self.config.word_mutation_rate,
         )
+        # Building the corpus index frees tens of MB of temporary objects.
+        release_free_memory()
         self.tree = app_commands.CommandTree(self)
         self._last_reply_at: defaultdict[int, float] = defaultdict(float)
         self._started_at = time.monotonic()

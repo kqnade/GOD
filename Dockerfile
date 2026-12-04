@@ -1,7 +1,10 @@
 FROM ghcr.io/astral-sh/uv:0.11.32 AS uv
 FROM python:3.14-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+# Janome ships its dictionary as about 110 MB of Python source. Without
+# bytecode in the image it is recompiled on every start, which costs
+# roughly 450 MB of resident memory and a 1.2 GB peak. Compile at build time.
+ENV UV_COMPILE_BYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
