@@ -1,5 +1,5 @@
-FROM ghcr.io/astral-sh/uv:0.11.32 AS uv
-FROM python:3.14-slim
+FROM ghcr.io/astral-sh/uv:0.13.15 AS uv
+FROM python:3.15-slim
 
 # Janome ships its dictionary as about 110 MB of Python source. Without
 # bytecode in the image it is recompiled on every start, which costs
